@@ -1,0 +1,37 @@
+score_model:
+  _target_: bioemu.shortcuts.DiGConditionalScoreModel
+  dim_model: 512     # 512
+  dim_pair: 128
+  num_layers: 6      # 8
+  num_heads: 16      # 32
+  dim_hidden: 512    # 1024
+  dim_single_rep: 256
+  dropout: 0.1
+  num_buckets: 64
+  max_distance_relative: 128
+  extra_residue_embeds: false
+  predict_var: false  # 是否预测方差（与 training.var.enabled 配合使用）
+  predict_torsion: true  # 启用 torsion angle 预测
+  self_conditioning: true  # 启用 distogram 自条件化（训练时50%概率使用）
+  iterative_structure: true  # SE3-diffusion 风格迭代更新 rigids（设为 true 启用）
+
+sdes:
+  pos:
+    _target_: bioemu.shortcuts.CosineVPSDE
+    s: 0.008
+    # _target_: bioemu.shortcuts.LinearVPSDE
+    # beta_min: 0.1    # Starting noise rate (t=0)
+    # beta_max: 20.0   # Ending noise rate (t=1)
+    
+  node_orientations:
+    _target_: bioemu.shortcuts.DiGSO3SDE
+    eps_t: 0.001
+    num_sigma: 1000
+    num_omega: 2000
+    omega_exponent: 3
+    l_max: 2000
+    sigma_min: 0.02
+    sigma_max: 2.33
+    tol: 1.0e-7
+    cache_dir: ~/sampling_so3_cache
+    overwrite_cache: false

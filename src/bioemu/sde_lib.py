@@ -42,8 +42,8 @@ def maybe_expand(
         return x
     else:
         if x.shape[0] == batch.shape[0]:
-            logging.warning(
-                "Warning: batch shape is == x shape, are you trying to expand something that is already expanded?"
+            logging.debug(
+                "batch shape is == x shape, are you trying to expand something that is already expanded?"
             )
         return x[batch]
 
@@ -134,12 +134,25 @@ class BaseVPSDE(SDE):
     def sigma(self, t: torch.Tensor):
         return self.marginal_prob(t, t)[1]
 
-    def prior_sampling(
+    def sample_marginal(
         self,
-        shape: torch.Size | tuple,
-        device: DeviceLikeType | None = None,
+        x: torch.Tensor,
+        t: torch.Tensor,
+        batch_idx: torch.LongTensor | None = None,
     ) -> torch.Tensor:
-        return torch.randn(*shape, device=device)
+        """Sample marginal for x(t) given x(0).
+        Returns:
+          sampled x(t)
+        """
+        mean, std = self.marginal_prob(x=x, t=t, batch_idx=batch_idx)
+        z = torch.randn_like(x)
+        return mean + std * z
+
+    def prior_sampling(self, shape, device):
+        return torch.randn(shape, device=device)
+
+    def prior_logp(self, z):
+        raise NotImplementedError("prior_logp not implemented for BaseVPSDE")
 
     def sde(
         self,
@@ -167,4 +180,39 @@ class CosineVPSDE(BaseVPSDE):
     def _marginal_mean_coeff(self, t: torch.Tensor) -> torch.Tensor:
         mean_coeff = torch.cos((t + self.s) / (1 + self.s) * np.pi / 2) / self.c
         # Horror: torch.cos(np.pi/2) < 0
+        return torch.clip(mean_coeff, 0, 1)
+
+
+class LinearVPSDE(BaseVPSDE):
+    """Variance-preserving SDE with linear noise schedule.
+    
+    More stable than cosine schedule, especially at high t values.
+    Uses linear interpolation for beta: beta(t) = beta_min + t * (beta_max - beta_min)
+    
+    The marginal distribution at time t has:
+        mean_coeff = exp(-0.5 * integral_0^t beta(s) ds)
+                   = exp(-0.5 * (beta_min * t + 0.5 * (beta_max - beta_min) * t^2))
+    """
+
+    def __init__(self, beta_min: float = 0.1, beta_max: float = 20.0):
+        """
+        Args:
+            beta_min: Starting noise rate (at t=0). Default 0.1.
+            beta_max: Ending noise rate (at t=1). Default 20.0.
+        """
+        self.beta_min = beta_min
+        self.beta_max = beta_max
+
+    def beta(self, t: torch.Tensor) -> torch.Tensor:
+        """Linear interpolation of beta from beta_min to beta_max."""
+        return self.beta_min + t * (self.beta_max - self.beta_min)
+
+    def _marginal_mean_coeff(self, t: torch.Tensor) -> torch.Tensor:
+        """Compute exp(-0.5 * integral_0^t beta(s) ds).
+        
+        integral_0^t beta(s) ds = integral_0^t (beta_min + s*(beta_max-beta_min)) ds
+                                = beta_min * t + 0.5 * (beta_max - beta_min) * t^2
+        """
+        integral = self.beta_min * t + 0.5 * (self.beta_max - self.beta_min) * t ** 2
+        mean_coeff = torch.exp(-0.5 * integral)
         return torch.clip(mean_coeff, 0, 1)

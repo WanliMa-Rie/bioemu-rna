@@ -1,17 +1,3 @@
-# Vim swap files
-*.swp
-
-#vs code
-.vscode
-.vscode/
-
-# Jetbrains
-.idea
-.run
-
-# Emacs
-*.~undo-tree~
-
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
@@ -65,35 +51,8 @@ coverage.xml
 .pytest_cache/
 cover/
 
-# Translations
-*.mo
-*.pot
-
-# Django stuff:
-*.log
-local_settings.py
-db.sqlite3
-db.sqlite3-journal
-
-# Flask stuff:
-instance/
-.webassets-cache
-
-# Scrapy stuff:
-.scrapy
-
-# Sphinx documentation
-**/docs/_build/
-
 # Jupyter Notebook
 .ipynb_checkpoints
-
-# IPython
-profile_default/
-ipython_config.py
-
-# pytest
-.testmondata*
 
 # Environments
 .env
@@ -104,31 +63,18 @@ ENV/
 env.bak/
 venv.bak/
 
-# Spyder project settings
-.spyderproject
-.spyproject
+# IDES
+.vscode/
+.idea/
 
-# Rope project settings
-.ropeproject
+# Logs and Debug
+wandb/
+logs/
+*.log
 
-# mkdocs documentation
-/site
-
-# mypy
-.mypy_cache/
-.dmypy.json
-dmypy.json
-
-# ruff
-.ruff_cache/
-
-# Cython debug symbols
-cython_debug/
-
-# Default folder for external software
-.extern/
-
-# Checkpoint files
-*.pth
-*.pt
-
+# Other files
+se3_diffusion/
+rna_backbone/
+notebooks/
+.github/
+diffusion_demo.png

@@ -15,9 +15,12 @@ class ChemGraph(Data):
     edge_index: torch.Tensor  # [2, num_edges]
     single_embeds: torch.Tensor  # [num_nodes, EVOFORMER_NODE_DIM]
     pair_embeds: torch.Tensor  # [num_nodes**2, EVOFORMER_EDGE_DIM]
-    sequence: str  # amino acid sequence of the protein
+    sequence: str  # RNA nucleotide sequence (A, C, G, U)
     system_id: str  # optional identifier for the protein sequence, e.g. a PDB ID.
     node_labels: torch.LongTensor  # [num_nodes,],  indicates residue type. Ignored unless `extra_residue_embeds` is True.
+    residue_mask: torch.Tensor  # [num_nodes,] mask for valid residues
+    torsion_angles_sin_cos: torch.Tensor  # [num_nodes, 7, 2] torsion angles (sin, cos)
+    torsion_angles_mask: torch.Tensor  # [num_nodes, 7] torsion angle validity mask
 
     def replace(self, **kwargs: Any) -> ChemGraph:
         """Returns a shallow copy of the ChemGraph with updated fields."""

@@ -1,0 +1,81 @@
+# BioEmu RNA Cluster 训练配置
+
+training:
+  epochs: 300
+  batch_size: 32
+  grad_clip: 1.0
+  # output_dir: /projects/u5cs/wanli/bioemu_runs/ensemble1_dropout04_t09_bigDiG_90train
+  output_dir: /projects/u5cs/wanli/bioemu_runs/structure1
+  
+  sigma_eps: 1.0e-6
+  t_eps: 1.0e-3
+  
+  # Loss weights
+  translation_loss_weight: 2.0
+  rotation_loss_weight: 1.0         
+  torsion_loss_weight: 1.0
+  bb_atom_loss_weight: 1.0      # BB atom loss weight
+  dist_mat_loss_weight: 1.0     # Pairwise distance matrix loss weight
+  aux_loss_weight: 1.0          # Global auxiliary loss weight
+  bb_atom_scale: 0.1            # Scale for BB atom features
+  # Thresholds for aux loss
+  aux_loss_threshold: 0.25         
+  t_normalize_clip: 0.85         # Clip for norm_scale = 1 - min(t, clip)
+
+  # Validation settings
+  val_every: 5            # Validate every N epochs
+  val_num_clusters: 20     # Number of clusters to sample
+  val_num_samples: 10     # Samples per cluster
+  sampling_max_t: 0.9    # Max t for sampling (0.99 for linear, 0.9 for cosine if unstable)
+  sampler_type: dpm     # "dpm" or "ddpm" - ddpm is simpler for debugging
+  sampling_steps: 60     # Number of denoising steps for DPM solver
+  
+  # Single-structure validation (for debugging structure learning)
+  val_str: true          # If true, use single-structure RMSD validation instead of ensemble metrics
+  val_num_str: 40        # Number of structures to validate (when val_str=true)
+    
+  # Gaussian Distribution Score (方差预测 - 方案二 Cholesky)
+  var:
+    enabled: false           # 是否启用方差预测
+    lambda_ens: 1.0          # Ensemble loss 权重
+    ensemble_k: 5            # 每个样本从 cluster 中采样的结构数 K
+
+optimizer:
+  name: Adam
+  learning_rate: 0.0001
+  beta1: 0.9
+  beta2: 0.999
+  epsilon: 1.0e-8
+  weight_decay: 0.0
+
+data:
+  # Cluster 数据目录根路径
+  cluster_data_root: /projects/u5cs/wanli/rna_ensemble_data
+  
+  # New data format: true = use new input_data.json format with flat structure_ids
+  new_data: true
+  
+  # Ensemble mode: true = use all structures per cluster, false = use only representative
+  ensemble: true
+  
+  # Real structure mode: true = only use structure_ids (experimental), ignore af3_structures_ids
+  real_structure: false
+  
+  # 训练/验证/测试划分比例
+  train_ratio: 0.8
+  val_ratio: 0.1
+  test_ratio: 0.1
+  split_seed: 42
+  
+  # 通用配置
+  num_workers: 16
+
+model:
+  config_path: config/training/model_config.yaml
+
+# Wandb logging (optional)
+wandb:
+  enabled: true
+  project: bioemu-debug
+  # run_name: ensemble1_dropout04_t09_bigDiG_90train # Optional, auto-generated if not set
+  run_name: structure1

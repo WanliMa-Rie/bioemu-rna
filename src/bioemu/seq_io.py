@@ -59,3 +59,13 @@ def check_protein_valid(seq: str) -> None:
     """Checks that input protein sequence is consistent with the standard IUPAC 20 amino acid types"""
     for aa in seq:
         assert aa in IUPACPROTEIN, f"Sequence contains non-valid protein character: {aa}"
+
+
+IUPACRNA = frozenset("ACGU")
+
+
+def check_rna_valid(seq: str) -> None:
+    """Checks that input RNA sequence is consistent with the standard IUPAC RNA nucleotides (A, C, G, U)"""
+    for nt in seq:
+        assert nt in IUPACRNA, f"Sequence contains non-valid RNA nucleotide: {nt}"
+

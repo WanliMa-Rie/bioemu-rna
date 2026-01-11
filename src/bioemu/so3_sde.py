@@ -543,7 +543,7 @@ def rotvec_to_rotmat(rotation_vectors: torch.Tensor, tol: float = 1e-7) -> torch
         torch.Tensor: Rotation in rotation matrix representation.
     """
     # Compute rotation angle as vector norm.
-    rotation_angles = torch.norm(rotation_vectors, dim=-1)
+    rotation_angles = torch.sqrt(torch.sum(rotation_vectors ** 2, dim=-1) + 1e-8)
 
     # Map axis to skew matrix basis.
     skew_matrices = vector_to_skew_matrix(rotation_vectors)
@@ -1109,7 +1109,8 @@ class BaseSampleSO3(nn.Module):
             torch.Tensor: Index tensor mapping the provided sigma values to the internal lookup
               table.
         """
-        return torch.bucketize(sigma, self.sigma_grid)
+        idx = torch.bucketize(sigma, self.sigma_grid)
+        return torch.clamp(idx, max=self.sigma_grid.shape[0] - 1)
 
     def expansion_function(
         self, omega_grid: torch.Tensor, sigma_grid: torch.Tensor

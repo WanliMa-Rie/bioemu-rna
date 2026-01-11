@@ -7,13 +7,54 @@ import numpy as np
 import torch
 from torch import nn
 from torch_geometric.utils import to_dense_adj, to_dense_batch
-
+from .so3_sde import rotmat_to_rotvec
 from .chemgraph import ChemGraph
-from .structure_module import StructureModule
+from .structure_module import StructureModule, StructureModuleIterative
+from bioemu.rna_backbone.models.torsion_net import TorsionAngleHead
 
 # Number of dimensions for the nodes and edges of Evoformer embeddings
 EVOFORMER_NODE_DIM: int = 384
 EVOFORMER_EDGE_DIM: int = 128
+
+# Self-conditioning distogram parameters (following SE(3)-diffusion)
+SC_DISTOGRAM_MIN_BIN: float = 1e-5  # Angstroms
+SC_DISTOGRAM_MAX_BIN: float = 20.0  # Angstroms
+SC_DISTOGRAM_NUM_BINS: int = 22
+
+
+def calc_distogram(
+    pos: torch.Tensor,
+    min_bin: float = SC_DISTOGRAM_MIN_BIN,
+    max_bin: float = SC_DISTOGRAM_MAX_BIN,
+    num_bins: int = SC_DISTOGRAM_NUM_BINS,
+) -> torch.Tensor:
+    """Calculate distogram for self-conditioning (following SE(3)-diffusion).
+    
+    Computes pairwise distances and creates a one-hot histogram based on
+    which distance bin each pair falls into.
+    
+    Args:
+        pos: [B, L, 3] position tensor (must be batched)
+        min_bin: Minimum distance for binning
+        max_bin: Maximum distance for binning  
+        num_bins: Number of distance bins
+        
+    Returns:
+        distogram: [B, L, L, num_bins] one-hot distance histogram
+    """
+    # Compute pairwise distances: [B, L, L, 1]
+    dists_2d = torch.linalg.norm(
+        pos[:, :, None, :] - pos[:, None, :, :], axis=-1
+    )[..., None]
+    
+    # Create bin edges (following SE(3)-diffusion exactly)
+    lower = torch.linspace(min_bin, max_bin, num_bins, device=pos.device)
+    upper = torch.cat([lower[1:], lower.new_tensor([1e8])], dim=-1)
+    
+    # One-hot binning: distance > lower AND distance < upper
+    dgram = ((dists_2d > lower) * (dists_2d < upper)).type(pos.dtype)
+    
+    return dgram
 
 
 class SinusoidalPositionEmbedder(nn.Module):
@@ -158,6 +199,10 @@ class DistributionalGraphormer(nn.Module):
         max_distance_relative: int = 128,
         dropout: float = 0.1,
         extra_residue_embeds: bool = False,
+        predict_var: bool = False,
+        predict_torsion: bool = True,
+        self_conditioning: bool = False,  # NEW: Enable distogram self-conditioning
+        iterative_structure: bool = False,  # NEW: Use SE3-diffusion style iterative updates
     ):
         """
         Basic distributional graphormer model. For architecture details, please refer to:
@@ -184,9 +229,15 @@ class DistributionalGraphormer(nn.Module):
                 T_out_transformed = R * T_out
                 R_out_transformed = R_out
             This makes it suitable for regressing the "invariant score", as in the DiG paper.
+            predict_var: Whether to predict variance (Gaussian distribution score).
+            iterative_structure: If True, use SE3-diffusion style iterative rigid updates.
         """
 
         super().__init__()
+        self.predict_var = predict_var
+        self.predict_torsion = predict_torsion
+        self.self_conditioning = self_conditioning
+        self.iterative_structure = iterative_structure
 
         self.d_model = dim_model
 
@@ -207,15 +258,56 @@ class DistributionalGraphormer(nn.Module):
             num_buckets=num_buckets, max_distance=max_distance_relative, out_dim=dim_pair
         )
 
-        self.st_module = StructureModule(
-            d_pair=dim_pair,
-            n_layer=num_layers,
-            d_model=self.d_model,
-            n_head=num_heads,
-            dim_feedforward=dim_hidden,
-            dropout=dropout,
-            extra_residue_embeds=extra_residue_embeds,
-        )
+        # Choose between original and SE3-diffusion style structure module
+        if iterative_structure:
+            self.st_module = StructureModuleIterative(
+                d_pair=dim_pair,
+                n_layer=num_layers,
+                d_model=self.d_model,
+                n_head=num_heads,
+                dim_feedforward=dim_hidden,
+                dropout=dropout,
+                extra_residue_embeds=extra_residue_embeds,
+                predict_var=predict_var,
+            )
+        else:
+            self.st_module = StructureModule(
+                d_pair=dim_pair,
+                n_layer=num_layers,
+                d_model=self.d_model,
+                n_head=num_heads,
+                dim_feedforward=dim_hidden,
+                dropout=dropout,
+                extra_residue_embeds=extra_residue_embeds,
+                predict_var=predict_var,
+            )
+        
+        # Global coupling head for Gaussian distribution score (Scheme 2)
+        if predict_var:
+            self.fc_C_global = nn.Sequential(
+                nn.LayerNorm(dim_pair),
+                nn.Linear(dim_pair, 1),
+            )
+        
+        if self.predict_torsion:
+            self.torsion_head = TorsionAngleHead(
+                c_in=self.d_model,
+                c_hidden=128,
+                no_blocks=2,
+                no_angles=8,
+                epsilon=1e-12,
+            )
+        
+        # Self-conditioning: distogram projection to pair representation
+        if self.self_conditioning:
+            self.sc_dgram_proj = nn.Sequential(
+                nn.Linear(SC_DISTOGRAM_NUM_BINS, dim_pair),
+                nn.ReLU(),
+                nn.Linear(dim_pair, dim_pair),
+                nn.ReLU(),
+                nn.Linear(dim_pair, dim_pair),
+                nn.LayerNorm(dim_pair)
+            )
 
     def forward(
         self,
@@ -224,10 +316,11 @@ class DistributionalGraphormer(nn.Module):
         batch_index: torch.Tensor,
         t: torch.Tensor,
         context: ChemGraph,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        sc_pos: torch.Tensor | None = None,  # NEW: Self-conditioning positions [N, 3]
+    ) -> dict[str, torch.Tensor]:
         """
-        Predict translation and rotation scores based on noisy positions and node orientations.
-        This function takes and returns quantities in sparse batch format.
+        Predict denoised (x0) positions and rotations based on noisy positions and node
+        orientations. This function takes and returns quantities in sparse batch format.
 
         Args:
             x: [N, 3] node positions.
@@ -235,11 +328,12 @@ class DistributionalGraphormer(nn.Module):
             batch_index: Sparse batch indices.
             t: Current diffusion time steps.
             context: Current batch in ChemGraph format. Used for embeddings, labels and masking.
+            sc_pos: [N, 3] Optional self-conditioning positions from previous prediction.
 
         Returns:
-            Predicted translation and rotation scores, both in vector representation. The
-            translation score will be equivariant and the rotation score invariant to global pose
-            rotations.
+            Dictionary containing:
+                - "x0_pos": [N, 3] predicted clean positions (same normalized space as input)
+                - "x0_rot": [N, 3, 3] predicted clean rotations (forward rotations, local->global)
         """
         batch_index = context.batch
         # Convert from sparse graph representation to dense representation used by DiG.
@@ -284,6 +378,15 @@ class DistributionalGraphormer(nn.Module):
             0
         )  # [L, L], integer relative sequence positions.
         x2d = x2d + self.rp_proj(pos_sequence)[None]
+        
+        # Self-conditioning: add distogram embedding to x2d
+        if self.self_conditioning and sc_pos is not None:
+            # Convert sc_pos from sparse to dense
+            sc_pos_dense, _ = to_dense_batch(sc_pos, batch_index)  # [B, L, 3]
+            # Compute distogram: [B, L, L, num_bins]
+            sc_dgram = calc_distogram(sc_pos_dense)
+            # Project to pair dimension and add to x2d
+            x2d = x2d + self.sc_dgram_proj(sc_dgram)
 
         z = (~attn_mask).long().sum(-1, keepdims=True)  # [B, 1], number of unmasked elements.
         filled_mask = attn_mask.masked_fill(
@@ -295,27 +398,93 @@ class DistributionalGraphormer(nn.Module):
             0, 3, 1, 2
         )  # [B, 1, 1, L], this has the value -inf for elements that are masked.
 
-        # Change in translation and rotation. At this point, both quantities are invariant to global
-        # SE(3) transformations.
-        (
-            T_eps,
-            IR_eps,
-        ) = self.st_module(  # st_module plays an equivalent role to BackboneUpdate in the Algorithm 20 of AF2 supplement.
-            (T_perturbed, IR_perturbed), x1d, x2d, bias, context
-        )
-
-        # Introduce orientation dependence of the translation score.
-        T_eps = torch.matmul(IR_perturbed.transpose(-1, -2), T_eps.unsqueeze(-1)).squeeze(-1)
-        T_out, R_out = T_eps, IR_eps
+        # Run structure module
+        if self.iterative_structure:
+            # SE3-diffusion style: iterative rigid updates, returns dict
+            # node_mask: 1 for valid residues, 0 for padding
+            node_mask = mask.float()  # [B, L]
+            
+            # For now, diffuse all residues (no fixed mask)
+            # TODO: support fixed_mask for motif scaffolding
+            diffuse_mask = node_mask
+            
+            struct_output = self.st_module(
+                pose=(T_perturbed, IR_perturbed),
+                x1d=x1d,
+                x2d=x2d,
+                bias=bias,
+                context=context,
+                node_mask=node_mask,
+                diffuse_mask=diffuse_mask,
+            )
+            
+            # Extract outputs from dict
+            T_out_dense = struct_output['x0_pos']  # [B, L, 3]
+            R_out_dense = struct_output['x0_rot']  # [B, L, 3, 3]
+            x_encoded = struct_output['node_embed']  # [B, L, C]
+            L_local_params = struct_output.get('L_local_params')  # [B, L, 6] or None
+            
+        else:
+            # Original DiG style: single-shot prediction
+            (
+                pos_update_local,
+                rot_update,
+                L_local_params,
+                x_encoded,
+            ) = self.st_module(
+                (T_perturbed, IR_perturbed), x1d, x2d, bias, context
+            )
+            
+            # Construct x0 predictions from updates
+            # pos_update_local is in local frame, transform to global
+            T_out_dense = T_perturbed + torch.matmul(
+                IR_perturbed.transpose(-1, -2), pos_update_local.unsqueeze(-1)
+            ).squeeze(-1)  # [B, L, 3]
+            
+            # rot_update is [B, L, 9], reshape to [B, L, 3, 3] and compose with input
+            rot_update_mat = rot_update.reshape(*rot_update.shape[:-1], 3, 3)
+            # Project to SO(3) via SVD
+            U, _, Vh = torch.linalg.svd(rot_update_mat)
+            rot_update_mat = torch.matmul(U, Vh)
+            # Ensure proper rotation (det=1)
+            det = torch.linalg.det(rot_update_mat)
+            rot_update_mat = rot_update_mat * det.unsqueeze(-1).unsqueeze(-1).sign()
+            R_out_dense = torch.matmul(IR_perturbed, rot_update_mat)  # [B, L, 3, 3]
 
         # Return back to sparse graph representation
-        T_out = T_out[mask]  # [N, 3]
-        R_out = R_out[mask]  # [N, 3], in axis angle representation.
-
-        return (
-            T_out,
-            R_out,
-        )
+        T_out = T_out_dense[mask]  # [N, 3]
+        R_out = R_out_dense[mask]  # [N, 3, 3]
+        
+        result = {
+            "x0_pos": T_out,           # [N, 3] predicted clean position
+            "x0_rot": R_out,           # [N, 3, 3] predicted clean rotation (inverse)
+        }
+        
+        if self.predict_torsion:
+            # Predict 8 torsion angles (sin, cos) using encoded features
+            _, torsion_pred_dense = self.torsion_head(x_encoded, x1d)
+            torsion_out = torsion_pred_dense[mask]
+            result["torsion_angles"] = torsion_out
+        
+        # Variance outputs for Gaussian distribution score
+        if self.predict_var:
+            if L_local_params is not None:
+                # Local Cholesky params (3x3): [B, L, 6] -> [N, 6]
+                L_local_out = L_local_params[mask]  # [N, 6]
+                result["L_local_params"] = L_local_out
+            
+            # Global coupling from pair representation: x2d [B, L, L, C] -> C_global [B, L, L]
+            C_logits = self.fc_C_global(x2d).squeeze(-1)  # [B, L, L]
+            # Symmetrize to ensure correlation matrix structure
+            C_global = (C_logits + C_logits.transpose(-1, -2)) / 2
+            # Set diagonal to 1 (correlation matrix property)
+            L = C_global.shape[-1]
+            C_global = C_global - torch.diag_embed(C_global.diagonal(dim1=-2, dim2=-1))
+            C_global = C_global + torch.eye(L, device=C_global.device, dtype=C_global.dtype)
+            result["C_global"] = C_global  # [B, L, L]
+            result["dense_mask"] = mask  # [B, L] for converting back
+        
+        return result
 
     def __str__(self) -> str:
         """
@@ -329,6 +498,10 @@ class DistributionalGraphormer(nn.Module):
 class DiGConditionalScoreModel(torch.nn.Module):
     """Wrapper to convert the DiG nn.Module neural network that operates directly on position
     and rotation tensors into a ScoreModel that operates on ChemGraph objects.
+    
+    When predict_var=True, also returns variance parameters for Gaussian distribution score.
+    When self_conditioning=True, accepts optional sc_pos for distogram-based self-conditioning.
+    When iterative_structure=True, uses SE3-diffusion style iterative rigid updates.
     """
 
     def __init__(
@@ -343,11 +516,18 @@ class DiGConditionalScoreModel(torch.nn.Module):
         max_distance_relative: int = 128,
         dropout: float = 0.1,
         extra_residue_embeds: bool = False,
+        predict_var: bool = False,
+        predict_torsion: bool = True,
+        self_conditioning: bool = False,  # Enable distogram self-conditioning
+        iterative_structure: bool = False,  # NEW: SE3-diffusion style iterative updates
     ):
         """
         Args: all passed through to DistributionalGraphormer
         """
         super().__init__()
+        self.predict_var = predict_var
+        self.self_conditioning = self_conditioning
+        self.iterative_structure = iterative_structure
         self.model_nn = DistributionalGraphormer(
             dim_model=dim_model,
             dim_pair=dim_pair,
@@ -359,9 +539,18 @@ class DiGConditionalScoreModel(torch.nn.Module):
             max_distance_relative=max_distance_relative,
             dropout=dropout,
             extra_residue_embeds=extra_residue_embeds,
+            predict_var=predict_var,
+            predict_torsion=predict_torsion,
+            self_conditioning=self_conditioning,
+            iterative_structure=iterative_structure,
         )
 
-    def forward(self, x: ChemGraph, t: torch.Tensor) -> ChemGraph:
+    def forward(
+        self, 
+        x: ChemGraph, 
+        t: torch.Tensor,
+        sc_pos: torch.Tensor | None = None,  # NEW: Self-conditioning positions [N, 3]
+    ) -> dict[str, torch.Tensor]:
         # NOTE: the DiG structure model uses a time embedding intended for integer time
         # steps between 0 and num_timesteps (1000 by default). The SDE gets times between
         # 0 and 1, where the filter used in the embedding is less expressive. To avoid
@@ -375,15 +564,14 @@ class DiGConditionalScoreModel(torch.nn.Module):
 
         context = x.replace(pos=None, node_orientations=None)
 
-        # pos is the translation score, node_orientations is the rotation score in axis
-        # angle representation.
-        pos_effective = x.pos
-        (pos, node_orientations) = self.model_nn(
-            x=pos_effective,
+        result = self.model_nn(
+            x=x.pos,
             node_orientations=node_orientations_effective,
             batch_index=x.batch,
             t=time_effective,
             context=context,
+            sc_pos=sc_pos,  # NEW: Pass self-conditioning positions
         )
 
-        return x.replace(pos=pos, node_orientations=node_orientations)
+        return result
+

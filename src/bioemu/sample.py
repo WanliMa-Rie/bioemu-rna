@@ -18,10 +18,10 @@ from tqdm import tqdm
 
 from .chemgraph import ChemGraph
 from .convert_chemgraph import save_pdb_and_xtc
-from .get_embeds import get_colabfold_embeds
+from .get_embeds_af3 import get_af3_embeds
 from .model_utils import load_model, load_sdes, maybe_download_checkpoint
 from .sde_lib import SDE
-from .seq_io import check_protein_valid, parse_sequence, write_fasta
+from .seq_io import check_rna_valid, parse_sequence, write_fasta
 from .utils import (
     count_samples_in_output_dir,
     format_npz_samples_filename,
@@ -34,33 +34,13 @@ DEFAULT_DENOISER_CONFIG_DIR = Path(__file__).parent / "config/denoiser/"
 SupportedDenoisersLiteral = Literal["dpm", "heun"]
 SUPPORTED_DENOISERS = list(typing.get_args(SupportedDenoisersLiteral))
 
-# Mapping used in training of BioEmu-1.2 model.
+# RNA nucleotide mapping for training (consistent with training/dataset.py)
 _NODE_LABEL_MAPPING: dict[str, int] = {
     "A": 1,
-    "R": 15,
-    "N": 12,
-    "D": 3,
     "C": 2,
-    "Q": 14,
-    "E": 4,
-    "G": 6,
-    "H": 7,
-    "I": 8,
-    "L": 10,
-    "K": 9,
-    "M": 11,
-    "F": 5,
-    "P": 13,
-    "S": 16,
-    "T": 17,
-    "W": 19,
-    "Y": 20,
-    "V": 18,
-    "U": 21,
-    "O": 22,
+    "G": 3,
+    "U": 4,
     "X": 0,
-    "B": 23,
-    "Z": 25,
 }
 
 
@@ -132,8 +112,8 @@ def main(
     # Parse FASTA or A3M file if sequence is a file path. Extract the actual sequence.
     sequence = parse_sequence(sequence)
 
-    # Check input sequence is valid
-    check_protein_valid(sequence)
+    # Check input RNA sequence is valid
+    check_rna_valid(sequence)
 
     fasta_path = output_dir / "sequence.fasta"
     if fasta_path.is_file():
@@ -219,11 +199,19 @@ def get_context_chemgraph(
 ) -> ChemGraph:
     n = len(sequence)
 
-    single_embeds_file, pair_embeds_file = get_colabfold_embeds(
+    # =========================================================================
+    # TODO: Replace with real AF3 Pairformer embedding generation
+    # The current implementation uses a mock AF3 module.
+    # When you have the real AF3 weights, modify get_af3_embeds() or replace
+    # this section entirely with your Pairformer implementation.
+    # Expected output shape:
+    #   - single_embeds: (L, 384)
+    #   - pair_embeds: (L, L, 128)
+    # =========================================================================
+    single_embeds_file, pair_embeds_file = get_af3_embeds(
         seq=sequence,
         cache_embeds_dir=cache_embeds_dir,
-        msa_file=msa_file,
-        msa_host_url=msa_host_url,
+        # model_name and checkpoint_path can be configured here
     )
     single_embeds = torch.from_numpy(np.load(single_embeds_file))
     pair_embeds = torch.from_numpy(np.load(pair_embeds_file))
